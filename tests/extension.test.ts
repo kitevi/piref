@@ -21,7 +21,6 @@ let exec: ReturnType<typeof vi.fn>;
 let fetchMock: ReturnType<typeof vi.fn>;
 let setEditorText: ReturnType<typeof vi.fn>;
 let notify: ReturnType<typeof vi.fn>;
-let setWidget: ReturnType<typeof vi.fn>;
 let ctx: ExtensionCommandContext;
 let on: ReturnType<typeof vi.fn>;
 let registerShortcut: ReturnType<typeof vi.fn>;
@@ -39,8 +38,7 @@ beforeEach(() => {
   registerShortcut = vi.fn();
   setEditorText = vi.fn();
   notify = vi.fn();
-  setWidget = vi.fn();
-  ctx = { ui: { setEditorText, notify, setWidget } } as unknown as ExtensionCommandContext;
+  ctx = { ui: { setEditorText, notify } } as unknown as ExtensionCommandContext;
   fetchMock = vi.fn().mockResolvedValue(new Response(new Uint8Array([80, 75, 3, 4])));
   vi.stubGlobal("fetch", fetchMock);
   piref({
@@ -73,13 +71,6 @@ describe("minimal Pi integration", () => {
     await run("ide");
     expect(files.readFile).toHaveBeenCalledWith(expect.stringContaining("ide-selection.json"), "utf8");
     expect(setEditorText).toHaveBeenCalledWith("Referencing /project/file.ts\n");
-    expect(notify).not.toHaveBeenCalled();
-  });
-
-  it.each(["", "explain this"])("requests a repaint after setting editor text (%j)", async args => {
-    await run("ide", args);
-    expect(setWidget).toHaveBeenCalledExactlyOnceWith("piref-repaint", undefined);
-    expect(setWidget.mock.invocationCallOrder[0]).toBeGreaterThan(setEditorText.mock.invocationCallOrder[0]!);
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -200,7 +191,6 @@ describe("minimal Pi integration", () => {
     files.readFile.mockRejectedValue(new Error("ENOENT"));
     await run("ide");
     expect(setEditorText).not.toHaveBeenCalled();
-    expect(setWidget).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining("No recent VS Code selection"), "warning");
   });
 
@@ -276,7 +266,6 @@ describe("minimal Pi integration", () => {
     files.readFile.mockResolvedValue(JSON.stringify({ ide: "vscode", timestamp: NOW, unsupported: true, scheme: "git" }));
     await run("ide");
     expect(setEditorText).not.toHaveBeenCalled();
-    expect(setWidget).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining("doesn't support file references"), "warning");
   });
 

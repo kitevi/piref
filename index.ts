@@ -194,8 +194,6 @@ export default function piref(pi: ExtensionAPI) {
         return;
       }
       ctx.ui.setEditorText(buildIdeText(result.selection, args));
-      // Older pi versions don't repaint after setEditorText; removing an unused widget does.
-      ctx.ui.setWidget("piref-repaint", undefined);
     },
   });
 
