@@ -16,19 +16,35 @@ interface LineRange {
 /** A git revision, or a stage of the git index (0 = staged, 1-3 = merge base, ours, theirs). */
 type GitSource = { revision: string } | { stage: number };
 
-interface Selection {
+/** A file, and the version of it that lines come from when that isn't the file itself. */
+interface Version {
   file: string;
+  git?: GitSource;
+  /** A VS Code local history snapshot of `file`. */
+  snapshot?: string;
+}
+
+interface Selection extends Version {
   ide: "vscode";
   timestamp: number;
   ranges: LineRange[];
-  git?: GitSource;
   cell?: number;
+  /** Set when the lines were selected in one side of a diff: the version on the other side. */
+  diffAgainst?: Version;
 }
 
 const UNSUPPORTED_EDITOR_MESSAGE =
   "This editor doesn't support file references (for example, an unsaved file). Open a saved file in VS Code and select there instead.";
 
 type SelectionResult = { kind: "file"; selection: Selection } | { kind: "unsupported" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isAbsolutePath(value: unknown): value is string {
+  return typeof value === "string" && isAbsolute(value);
+}
 
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
@@ -40,8 +56,8 @@ function parseRange(startLine: unknown, endLine: unknown): LineRange | null {
 }
 
 function parseGitSource(value: unknown): GitSource | null {
-  if (!value || typeof value !== "object") return null;
-  const { revision, stage } = value as Record<string, unknown>;
+  if (!isRecord(value)) return null;
+  const { revision, stage } = value;
   if (revision !== undefined && stage !== undefined) return null;
   // The revision is inserted into Pi's input: allow a single short token only.
   if (typeof revision === "string" && /^\S{1,200}$/.test(revision)) return { revision };
@@ -49,12 +65,28 @@ function parseGitSource(value: unknown): GitSource | null {
   return null;
 }
 
+function parseVersion(record: Record<string, unknown>): Version | null {
+  const { file, git, snapshot } = record;
+  if (!isAbsolutePath(file)) return null;
+  const version: Version = { file };
+  if (git !== undefined) {
+    const source = parseGitSource(git);
+    if (!source) return null;
+    version.git = source;
+  }
+  if (snapshot !== undefined) {
+    // Lines come from a git version or a snapshot, never both.
+    if (!isAbsolutePath(snapshot) || version.git) return null;
+    version.snapshot = snapshot;
+  }
+  return version;
+}
+
 async function readSelection(): Promise<SelectionResult | null> {
   try {
-    const data: unknown = JSON.parse(await readFile(SELECTION_FILE, "utf8"));
-    if (!data || typeof data !== "object") return null;
-    const record = data as Record<string, unknown>;
-    const { file, ide, timestamp, startLine, endLine } = record;
+    const record: unknown = JSON.parse(await readFile(SELECTION_FILE, "utf8"));
+    if (!isRecord(record)) return null;
+    const { ide, timestamp } = record;
     if (
       ide !== "vscode" ||
       typeof timestamp !== "number" || !Number.isSafeInteger(timestamp) ||
@@ -65,30 +97,23 @@ async function readSelection(): Promise<SelectionResult | null> {
       if (typeof record.scheme !== "string") return null;
       return { kind: "unsupported" };
     }
-    if (typeof file !== "string" || !isAbsolute(file)) return null;
-
-    const selection: Selection = { file, ide, timestamp, ranges: [] };
-    if (startLine !== undefined || endLine !== undefined) {
-      const range = parseRange(startLine, endLine);
-      if (!range) return null;
-      selection.ranges = [range];
-    }
+    const version = parseVersion(record);
+    if (!version) return null;
+    const selection: Selection = { ...version, ide, timestamp, ranges: [] };
     if (record.ranges !== undefined) {
-      // Several selections; startLine/endLine repeat the first for older Pi packages.
       if (!Array.isArray(record.ranges) || record.ranges.length === 0) return null;
-      const ranges = record.ranges.map(range =>
-        range && typeof range === "object" ? parseRange(range.startLine, range.endLine) : null);
+      const ranges = record.ranges.map(range => isRecord(range) ? parseRange(range.startLine, range.endLine) : null);
       if (ranges.some(range => range === null)) return null;
       selection.ranges = ranges as LineRange[];
-    }
-    if (record.git !== undefined) {
-      const git = parseGitSource(record.git);
-      if (!git) return null;
-      selection.git = git;
     }
     if (record.cell !== undefined) {
       if (!isPositiveInteger(record.cell)) return null;
       selection.cell = record.cell;
+    }
+    if (record.diffAgainst !== undefined) {
+      const against = isRecord(record.diffAgainst) ? parseVersion(record.diffAgainst) : null;
+      if (!against) return null;
+      selection.diffAgainst = against;
     }
     return { kind: "file", selection };
   } catch {
@@ -104,6 +129,22 @@ function formatGitSource(git: GitSource): string {
     : `${INDEX_STAGES[git.stage]} version in the git index`;
 }
 
+/** The version that lines come from, when it isn't the file itself. */
+function formatVersion({ git, snapshot }: Version): string | undefined {
+  if (git) return formatGitSource(git);
+  if (snapshot) return `local history snapshot ${snapshot}`;
+  return undefined;
+}
+
+/** Name the other side of a diff, giving its path only when it is a different file. */
+function formatDiffAgainst(against: Version, file: string): string {
+  const version = formatVersion(against);
+  if (!version) return against.file === file ? "the working tree" : against.file;
+  // "the staged version in the git index" and "the local history snapshot …", but "git revision HEAD"
+  const named = against.git && "revision" in against.git ? version : `the ${version}`;
+  return against.file === file ? named : `${named} of ${against.file}`;
+}
+
 function formatReference(selection: Selection): string {
   const lines = selection.ranges
     .map(({ startLine, endLine }) => startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`)
@@ -115,7 +156,11 @@ function formatReference(selection: Selection): string {
   } else if (lines) {
     reference += `:${lines}`;
   }
-  if (selection.git) reference += ` (${formatGitSource(selection.git)})`;
+  const notes: string[] = [];
+  const version = formatVersion(selection);
+  if (version) notes.push(version);
+  if (selection.diffAgainst) notes.push(`diff against ${formatDiffAgainst(selection.diffAgainst, selection.file)}`);
+  if (notes.length > 0) reference += ` (${notes.join("; ")})`;
   return `Referencing ${reference}\n`;
 }
 

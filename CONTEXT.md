@@ -25,9 +25,16 @@ What the Companion records when the active editor has no file path to reference 
 **Git source**:
 For editors that show a historical Git version, which version the selected line numbers belong to: a revision (`HEAD`, a commit) or an index stage (0 = staged, 1–3 = merge base, ours, theirs). Included in the Reference because the working-tree file may differ.
 
+**Diff counterpart**:
+For a selection in one side of a diff, the version shown on the other side: a file, a Git source, or a Local history snapshot. The Reference names it after "diff against" so the agent can reproduce the diff. Left out when the other side has no file (the clipboard, an unsaved file) or is the same version (Compare with Saved).
+_Avoid_: base, other side
+
+**Local history snapshot**:
+A full copy of a file that VS Code keeps in its user data directory and shows in the Timeline. Like a Git source, it names the version the selected line numbers belong to; the agent can read the snapshot directly.
+
 ## Agent instructions
 
 - Work test-first: `npm test` covers both the Pi package (`tests/extension.test.ts`) and the Companion against a hand-written `vscode` mock (`tests/vscode-mock.ts`). Extend the mock when the Companion uses new VS Code API.
 - Run `npm run typecheck` before finishing; it also compiles the Companion.
-- Keep the Selection file backward compatible: an older Pi package may read a newer Companion's output, and vice versa.
+- The Pi package and the Companion are always updated together: change the Selection file format freely, without compatibility for older versions.
 - Releases are manual (see `README.md`); never edit version numbers or push tags.

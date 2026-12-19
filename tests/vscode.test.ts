@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { activate, deactivate } from "../vscode-plugin/src/extension";
-import { window, workspace, type MockDocument, type MockSelection, type MockUri } from "./vscode-mock";
+import { TabInputTextDiff, Uri, window, workspace, type MockDocument, type MockSelection, type MockUri } from "./vscode-mock";
 
 const files = vi.hoisted(() => ({
   mkdirSync: vi.fn(),
@@ -14,7 +14,25 @@ vi.mock("node:fs", () => files);
 let disk: Map<string, string>;
 
 function fileUri(fsPath: string): MockUri {
-  return { scheme: "file", fsPath };
+  return new Uri({ scheme: "file", fsPath });
+}
+
+function gitUri(path: string, ref: string, extra: Record<string, string> = {}): MockUri {
+  return new Uri({ scheme: "git", fsPath: path, query: JSON.stringify({ path, ref, ...extra }) });
+}
+
+function speedyGitUri(revision: string, filePath: string, repo = "/my repo"): MockUri {
+  return new Uri({
+    scheme: "git-show",
+    fsPath: "/file.ts (abc1234)",
+    authority: revision,
+    query: filePath,
+    fragment: `repo=${encodeURIComponent(repo)}&nonce=1234`,
+  });
+}
+
+function showDiff(original: MockUri, modified: MockUri) {
+  window.tabGroups.activeTabGroup.activeTab = { input: new TabInputTextDiff(original, modified) };
 }
 
 function range(startLine: number, startCharacter: number, endLine: number, endCharacter: number): MockSelection {
@@ -53,6 +71,7 @@ beforeEach(() => {
   window.state.focused = true;
   window.activeNotebookEditor = undefined;
   window.tabGroups.all = [{ tabs: [{}] }];
+  window.tabGroups.activeTabGroup.activeTab = undefined;
   workspace.notebookDocuments = [];
   openEditor(fileUri("/project/file.ts"));
 });
@@ -122,9 +141,12 @@ describe("minimal VS Code companion", () => {
   ])("reports correct inclusive line ranges: %j", ({ endLine, endCharacter, expected }) => {
     select(range(3, 0, endLine, endCharacter));
     start();
-    expect(lastData()).toEqual({ ...lastData(), startLine: 4, endLine: expected });
-    expect(lastData()).not.toHaveProperty("selection");
-    expect(lastData()).not.toHaveProperty("ranges");
+    expect(lastData()).toEqual({
+      file: "/project/file.ts",
+      ide: "vscode",
+      timestamp: Date.now(),
+      ranges: [{ startLine: 4, endLine: expected }],
+    });
   });
 
   it("debounces repeated selection changes", () => {
@@ -204,10 +226,6 @@ describe("minimal VS Code companion", () => {
 });
 
 describe("git diff editors", () => {
-  function gitUri(path: string, ref: string, extra: Record<string, string> = {}): MockUri {
-    return { scheme: "git", fsPath: path, query: JSON.stringify({ path, ref, ...extra }) };
-  }
-
   it.each([
     { ref: "HEAD", git: { revision: "HEAD" } },
     { ref: "4beac8f97580daa60fc3483837151a5de264137d", git: { revision: "4beac8f97580daa60fc3483837151a5de264137d" } },
@@ -223,8 +241,7 @@ describe("git diff editors", () => {
       file: "/project/file.ts",
       ide: "vscode",
       timestamp: Date.now(),
-      startLine: 10,
-      endLine: 15,
+      ranges: [{ startLine: 10, endLine: 15 }],
       git,
     });
   });
@@ -239,23 +256,13 @@ describe("git diff editors", () => {
     expect(lastData()).toMatchObject({ unsupported: true, scheme: "git" });
   });
 
-  function speedyGitUri(revision: string, filePath: string, repo = "/my repo"): MockUri {
-    return {
-      scheme: "git-show",
-      fsPath: "/file.ts (abc1234)",
-      authority: revision,
-      query: filePath,
-      fragment: `repo=${encodeURIComponent(repo)}&nonce=1234`,
-    };
-  }
-
   it.each([
     { revision: "4beac8f97580daa60fc3483837151a5de264137d", git: { revision: "4beac8f97580daa60fc3483837151a5de264137d" } },
     { revision: "staged", git: { stage: 0 } },
   ])("references selected lines in Speedy Git documents at $revision", ({ revision, git }) => {
     openEditor(speedyGitUri(revision, "src/file.ts"), range(2, 0, 3, 1));
     start();
-    expect(lastData()).toMatchObject({ file: "/my repo/src/file.ts", startLine: 3, endLine: 4, git });
+    expect(lastData()).toMatchObject({ file: "/my repo/src/file.ts", ranges: [{ startLine: 3, endLine: 4 }], git });
   });
 
   it("reports Speedy Git submodule worktree documents as unsupported", () => {
@@ -265,19 +272,150 @@ describe("git diff editors", () => {
   });
 });
 
+describe("diff editors", () => {
+  const workingTree = fileUri("/project/file.ts");
+  const index = gitUri("/project/file.ts", "~");
+
+  it("names the version on the other side, so the agent can reproduce the diff", () => {
+    showDiff(index, workingTree);
+    openEditor(workingTree, range(9, 0, 14, 3));
+    start();
+    expect(lastData()).toEqual({
+      file: "/project/file.ts",
+      ide: "vscode",
+      timestamp: Date.now(),
+      ranges: [{ startLine: 10, endLine: 15 }],
+      diffAgainst: { file: "/project/file.ts", git: { stage: 0 } },
+    });
+  });
+
+  it("follows focus to the original side", () => {
+    showDiff(index, workingTree);
+    start();
+    openEditor(index, range(2, 0, 3, 0));
+    changeEditor();
+    expect(lastData()).toEqual({
+      file: "/project/file.ts",
+      ide: "vscode",
+      timestamp: Date.now(),
+      ranges: [{ startLine: 3, endLine: 3 }],
+      git: { stage: 0 },
+      diffAgainst: { file: "/project/file.ts" },
+    });
+  });
+
+  it.each([
+    { name: "two files (Compare Selected)", original: fileUri("/project/old.ts"), against: { file: "/project/old.ts" } },
+    {
+      name: "a renamed file in git",
+      original: gitUri("/project/old.ts", "HEAD"),
+      against: { file: "/project/old.ts", git: { revision: "HEAD" } },
+    },
+    {
+      name: "a Speedy Git commit",
+      original: speedyGitUri("4beac8f~1", "file.ts", "/project"),
+      against: { file: "/project/file.ts", git: { revision: "4beac8f~1" } },
+    },
+  ])("names the other side of a diff between $name", ({ original, against }) => {
+    showDiff(original, workingTree);
+    start();
+    expect(lastData()).toMatchObject({ file: "/project/file.ts", diffAgainst: against });
+  });
+
+  it("finds the selected file's pair in a multi-file diff", () => {
+    window.tabGroups.activeTabGroup.activeTab = {
+      input: {
+        textDiffs: [
+          new TabInputTextDiff(gitUri("/project/other.ts", "4beac8f^"), gitUri("/project/other.ts", "4beac8f")),
+          new TabInputTextDiff(gitUri("/project/file.ts", "4beac8f^"), gitUri("/project/file.ts", "4beac8f")),
+        ],
+      },
+    };
+    openEditor(gitUri("/project/file.ts", "4beac8f"));
+    start();
+    expect(lastData()).toEqual({
+      file: "/project/file.ts",
+      ide: "vscode",
+      timestamp: Date.now(),
+      git: { revision: "4beac8f" },
+      diffAgainst: { file: "/project/file.ts", git: { revision: "4beac8f^" } },
+    });
+  });
+
+  it.each([
+    { name: "the active tab is not a diff", input: { uri: workingTree } },
+    { name: "the editor is not part of the active diff", input: new TabInputTextDiff(gitUri("/project/other.ts", "~"), fileUri("/project/other.ts")) },
+    { name: "the other side has no file, as in Compare with Clipboard", input: new TabInputTextDiff(new Uri({ scheme: "clipboardCompare0", fsPath: "/project/file.ts" }), workingTree) },
+  ])("leaves the diff out when $name", ({ input }) => {
+    window.tabGroups.activeTabGroup.activeTab = { input };
+    start();
+    expect(lastData()).toEqual({ file: "/project/file.ts", ide: "vscode", timestamp: Date.now() });
+  });
+});
+
+describe("Compare with Saved and local history", () => {
+  const SNAPSHOT = "/home/me/.config/Code/User/History/-7f3a2b1c/AbCd.ts";
+
+  function savedUri(fsPath: string, scheme = "file"): MockUri {
+    return new Uri({ scheme: "showModifications", fsPath, query: JSON.stringify({ scheme, query: "" }) });
+  }
+
+  function historyUri(location: string, associatedResource = "file:///project/file.ts"): MockUri {
+    return new Uri({ scheme: "vscode-local-history", fsPath: "/project/file.ts", query: JSON.stringify({ location, associatedResource }) });
+  }
+
+  it("references the saved side of Compare with Saved as the file itself", () => {
+    showDiff(savedUri("/project/file.ts"), fileUri("/project/file.ts"));
+    openEditor(savedUri("/project/file.ts"), range(1, 0, 2, 0));
+    start();
+    expect(lastData()).toEqual({ file: "/project/file.ts", ide: "vscode", timestamp: Date.now(), ranges: [{ startLine: 2, endLine: 2 }] });
+  });
+
+  it("does not name the saved file as the other side of its own unsaved edits", () => {
+    showDiff(savedUri("/project/file.ts"), fileUri("/project/file.ts"));
+    start();
+    expect(lastData()).toEqual({ file: "/project/file.ts", ide: "vscode", timestamp: Date.now() });
+  });
+
+  it("references a local history snapshot as a version of its file", () => {
+    openEditor(historyUri(`file://${SNAPSHOT}`), range(9, 0, 9, 4));
+    start();
+    expect(lastData()).toEqual({
+      file: "/project/file.ts",
+      snapshot: SNAPSHOT,
+      ide: "vscode",
+      timestamp: Date.now(),
+      ranges: [{ startLine: 10, endLine: 10 }],
+    });
+  });
+
+  it("names the snapshot on the other side of Compare with File", () => {
+    showDiff(historyUri(`file://${SNAPSHOT}`), fileUri("/project/file.ts"));
+    start();
+    expect(lastData().diffAgainst).toEqual({ file: "/project/file.ts", snapshot: SNAPSHOT });
+  });
+
+  it.each([
+    { name: "Compare with Saved for a remote file", uri: savedUri("/project/file.ts", "vscode-remote") },
+    { name: "a snapshot stored remotely", uri: historyUri("vscode-remote://ssh-remote+box/home/me/History/AbCd.ts") },
+    { name: "local history of a remote file", uri: historyUri(`file://${SNAPSHOT}`, "vscode-remote://ssh-remote+box/project/file.ts") },
+    { name: "malformed local history", uri: new Uri({ scheme: "vscode-local-history", fsPath: "/project/file.ts", query: "{" }) },
+  ])("reports $name as unsupported", ({ uri }) => {
+    openEditor(uri);
+    start();
+    expect(lastData()).toMatchObject({ unsupported: true, scheme: uri.scheme });
+  });
+});
+
 describe("multiple selections", () => {
   it("reports every selected range in line order, merging overlaps", () => {
     select(range(20, 0, 21, 3), range(2, 0, 4, 1), range(4, 0, 5, 0), range(8, 3, 8, 3), range(9, 0, 9, 2));
     start();
-    expect(lastData()).toMatchObject({
-      startLine: 3,
-      endLine: 5,
-      ranges: [
-        { startLine: 3, endLine: 5 },
-        { startLine: 10, endLine: 10 },
-        { startLine: 21, endLine: 22 },
-      ],
-    });
+    expect(lastData().ranges).toEqual([
+      { startLine: 3, endLine: 5 },
+      { startLine: 10, endLine: 10 },
+      { startLine: 21, endLine: 22 },
+    ]);
   });
 
   it("omits line numbers when every cursor is empty", () => {
@@ -316,8 +454,7 @@ describe("non-reference editors", () => {
       ide: "vscode",
       timestamp: Date.now(),
       cell: 2,
-      startLine: 2,
-      endLine: 3,
+      ranges: [{ startLine: 2, endLine: 3 }],
     });
   });
 
@@ -353,7 +490,7 @@ describe("multiple windows", () => {
     window.state.focused = false;
     select(range(1, 0, 3, 0));
     changeSelection();
-    expect(current()).toMatchObject({ file: "/project/file.ts", startLine: 2, endLine: 3 });
+    expect(current()).toMatchObject({ file: "/project/file.ts", ranges: [{ startLine: 2, endLine: 3 }] });
   });
 
   it("does not take over another window's reference when activated in the background", () => {
@@ -370,7 +507,7 @@ describe("freshness", () => {
     select(range(4, 0, 5, 0));
     workspace.onDidChangeTextDocument.mock.calls[0]![0]({ document: window.activeTextEditor!.document });
     vi.advanceTimersByTime(100);
-    expect(current()).toMatchObject({ startLine: 5, endLine: 5 });
+    expect(current()).toMatchObject({ ranges: [{ startLine: 5, endLine: 5 }] });
   });
 
   it("ignores changes to documents that are not active", () => {
@@ -386,7 +523,7 @@ describe("freshness", () => {
     const started = Date.now();
     window.state.focused = false;
     vi.advanceTimersByTime(90 * 60 * 1000);
-    expect(current()).toMatchObject({ file: "/project/file.ts", startLine: 2, endLine: 2 });
+    expect(current()).toMatchObject({ file: "/project/file.ts", ranges: [{ startLine: 2, endLine: 2 }] });
     expect(current().timestamp).toBeGreaterThan(started);
     expect(Date.now() - current().timestamp).toBeLessThanOrEqual(10 * 60 * 1000);
   });

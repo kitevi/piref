@@ -47,16 +47,18 @@ References can include:
 | --- | --- |
 | A saved file | `Referencing /path/to/file.ts:10-15` |
 | Several selections (multiple cursors) | `Referencing /path/to/file.ts:3-5,10,21-22` |
-| A Git diff (VS Code's built-in Git or Speedy Git) | `Referencing /path/to/file.ts:10-15 (git revision HEAD)` or `(staged version in the git index)` |
+| A Git version (VS Code's built-in Git or Speedy Git) | `Referencing /path/to/file.ts:10-15 (git revision HEAD)` or `(staged version in the git index)` |
+| Either side of a diff | `Referencing /path/to/file.ts:10-15 (git revision HEAD; diff against the working tree)` or `Referencing /path/to/new.ts:4 (diff against /path/to/old.ts)` |
+| A local history snapshot (Timeline) | `Referencing /path/to/file.ts:10-15 (local history snapshot /home/you/.config/Code/User/History/-7f3a2b1c/AbCd.ts)` |
 | A notebook cell | `Referencing /path/to/notebook.ipynb, cell 2, lines 2-3` |
 
-Line numbers in a Git diff refer to the version shown on that side of the diff, which is why the revision or index stage is included.
+Line numbers in a diff refer to the version shown on the side you select in, which is why its Git revision, index stage, or snapshot is named. The version on the other side follows "diff against", so the agent can reproduce the diff itself with `git diff` or `diff`. This works in side-by-side and multi-file diffs from VS Code's built-in Git, Speedy Git, Compare Selected, and the Timeline. In Compare with Saved, the saved side is the file on disk, so it is referenced by its plain path. Local history snapshots are full copies that VS Code keeps in its user data directory, so the agent can read them directly.
 
-Unsaved files, submodule diffs, and other virtual editors cannot be referenced by path. The companion records an explicit unsupported status for those editors (still without storing source text), and `/ide` explains that limitation instead of inserting a stale reference. Focusing the Output panel or a non-text tab such as Settings or an image keeps the last reference.
+Unsaved files, the clipboard in Compare with Clipboard, submodule diffs, and other virtual editors cannot be referenced by path. The companion records an explicit unsupported status for those editors (still without storing source text), and `/ide` explains that limitation instead of inserting a stale reference. When one of them is the other side of a diff, the reference leaves out "diff against". Focusing the Output panel or a non-text tab such as Settings or an image keeps the last reference.
 
 With several VS Code windows open, the window you last focused owns the reference. Background windows never replace another window's reference, so a file reloading in a window you aren't looking at cannot steal it. All local Pi sessions share that one reference. No servers, ports, status widgets, or Pi file watchers are involved.
 
-Update the Pi package and the VS Code companion together: an older Pi package shows only the first line range and omits the Git revision.
+Always update the Pi package and the VS Code companion together. The format of `~/.pi/ide-selection.json` changes without compatibility for older versions, so a mismatched pair can drop or misplace line numbers.
 
 ## Development
 
